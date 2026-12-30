@@ -394,11 +394,11 @@ fn pkcs8_inner_sec1(der: &[u8]) -> Option<Vec<u8>> {
 /// last resort — a bare 32-byte scalar with no DER at all. `None` when none of the three read.
 fn private_scalar_bytes(der: &[u8]) -> Option<Vec<u8>> {
     if let Ok(k) = EcPrivateKey::from_der(der) {
-        return Some(k.private_key);
+        return Some(k.private_key.to_vec());
     }
     if let Some(inner) = pkcs8_inner_sec1(der) {
         if let Ok(k) = EcPrivateKey::from_der(&inner) {
-            return Some(k.private_key);
+            return Some(k.private_key.to_vec());
         }
     }
     if der.len() == QLEN_BYTES {
