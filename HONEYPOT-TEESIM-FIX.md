@@ -5,12 +5,12 @@ KeyMint TEE, no StrongBox) to this interceptor. Every probe is the same Honeypot
 mechanisms are the ones TEESimulator has — an in-process KeyMint TA (`kmr-ta` + BoringSSL) behind a
 keystore2 binder router, with a per-profile keybox and a `patch` / `generation` mode.
 
-Status: **code written, not yet built on a device.** The changes below are reasoned against the
-probe code in the upstream record and the keystore2/keymint sources, but nothing here has been
-flashed and re-run yet. Round 4 (below, §7) is the response to the first on-device report — M2007J3SG,
-2026-12-30, Domain A 2/2 detected — where A1/H1/H1b/H4a were already clean and the two remaining
-hits were `att_vts_char_wrap_diff` H3a (wrapped-key import `-33`) and `att_sentinel_immutability`
-(leaf re-signed between runs).
+Status: **built, not yet re-run on a device.** Round 1–3 code was flashed and produced the first
+on-device report (M2007J3SG, 2026-12-30, Domain A 2/2 detected) where A1/H1/H1b/H4a were already
+clean and the two remaining hits were `att_vts_char_wrap_diff` H3a (wrapped-key import `-33`) and
+`att_sentinel_immutability` (leaf re-signed between runs). Round 4 (§7) answers both; it is built
+as canary-86 (`TEESimulator-v4.0-86-f49f5ea-{Release,Debug}.zip`, commit `f49f5ea`) and has not yet
+been run on the device.
 
 | Probe | What TEESimulator did before | What it does now |
 | --- | --- | --- |
@@ -219,6 +219,9 @@ reboot, run #2:
 `version: v4.0, versionCode: 34`. This change was not version-bumped: the identity that identifies
 the build is the commit the module was built from (`TEESimulator-v4.0-<count>-<sha>-Release.zip`),
 so quote that when filing the on-device result against this record.
+
+Round 4 shipped as **canary-86** (`TEESimulator-v4.0-86-f49f5ea-Release.zip` /
+`-Debug.zip`, commit `f49f5ea`, 86 commits on this branch).
 
 Changed files:
 
