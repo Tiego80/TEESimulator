@@ -415,6 +415,61 @@ pub unsafe extern "C" fn teesim_km_import_key(
     }
 }
 
+/// importWrappedKey. Unwraps `wrapped_key_data` with the wrapping key whose blob is
+/// `wrapping_key_blob` — which must be one of this TA's (marked) blobs, so the router only calls
+/// this for a wrapping key it minted. `masking_key` is the key keystore2 generated (zeroes when the
+/// caller supplied none); `unwrapping_params` are the authorizations of the new key.
+///
+/// # Safety
+/// See module docs; every pointer/length pair must be valid for the call (null with length 0 is
+/// accepted for the byte buffers).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn teesim_km_import_wrapped_key(
+    ta: *mut Ta,
+    wrapped_key_data: *const u8,
+    wrapped_key_data_len: usize,
+    wrapping_key_blob: *const u8,
+    wrapping_key_blob_len: usize,
+    masking_key: *const u8,
+    masking_key_len: usize,
+    unwrapping_params: *const KmParam,
+    n_unwrapping_params: usize,
+    password_sid: i64,
+    biometric_sid: i64,
+    out: *mut *mut TsCreationResult,
+) -> i32 {
+    match call(|| {
+        let _lk = crate::lock_ta();
+        let ta = &mut *ta;
+        let wrapped = if wrapped_key_data.is_null() {
+            Vec::new()
+        } else {
+            slice::from_raw_parts(wrapped_key_data, wrapped_key_data_len).to_vec()
+        };
+        let wrapping = if wrapping_key_blob.is_null() {
+            Vec::new()
+        } else {
+            slice::from_raw_parts(wrapping_key_blob, wrapping_key_blob_len).to_vec()
+        };
+        let masking = if masking_key.is_null() {
+            Vec::new()
+        } else {
+            slice::from_raw_parts(masking_key, masking_key_len).to_vec()
+        };
+        let params = to_keyparams(unwrapping_params, n_unwrapping_params)?;
+        let result = ta.import_wrapped_key(wrapped, &wrapping, masking, params, password_sid,
+                                          biometric_sid)?;
+        Ok(TsCreationResult::new(result))
+    }) {
+        Ok(r) => {
+            *out = Box::into_raw(Box::new(r));
+            0
+        }
+        Err(code) => code,
+    }
+}
+
 /// Re-sign a real hardware attestation `leaf` (DER) under this profile's keybox with a patched
 /// (locked/Verified) root of trust; see `Ta::patch_attestation`. On success *out holds the new chain
 /// `[patched leaf, keybox chain]` with an empty key blob and characteristics.

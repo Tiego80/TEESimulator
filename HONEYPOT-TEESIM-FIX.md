@@ -7,13 +7,17 @@ keystore2 binder router, with a per-profile keybox and a `patch` / `generation` 
 
 Status: **code written, not yet built on a device.** The changes below are reasoned against the
 probe code in the upstream record and the keystore2/keymint sources, but nothing here has been
-flashed and re-run yet.
+flashed and re-run yet. Round 4 (below, §7) is the response to the first on-device report — M2007J3SG,
+2026-12-30, Domain A 2/2 detected — where A1/H1/H1b/H4a were already clean and the two remaining
+hits were `att_vts_char_wrap_diff` H3a (wrapped-key import `-33`) and `att_sentinel_immutability`
+(leaf re-signed between runs).
 
 | Probe | What TEESimulator did before | What it does now |
 | --- | --- | --- |
 | A1 `att_attest_key_split` | Attest key already minted in the TA (`cA:TRUE`, `keyCertSign`), child signed by it, same patched RoT on both leaves. `resign` could in principle re-root a leaf whose issuer is not the keybox batch subject. | Unchanged for fresh keys; `patch_attestation` now detects "already ours" leaves by issuer and returns them byte-identical (§4). |
-| A7 `att_sentinel_immutability` | Patch-mode leaf re-signed with BoringSSL's **random** ECDSA nonce; `ReAttest` re-signs any stored key whose chain is not rooted in a configured keybox, so a re-attest after a config push/keybox change mutates the leaf and its signature. | RFC 6979 deterministic ECDSA (HMAC-DRBG over the P-256 order), plus an idempotent no-op for an already-patched leaf (§1). |
+| A7 `att_sentinel_immutability` | Patch-mode leaf re-signed with BoringSSL's **random** ECDSA nonce; `ReAttest` re-signs any stored key whose chain is not rooted in a configured keybox, so a re-attest after a config push/keybox change mutates the leaf and its signature. | RFC 6979 deterministic ECDSA (HMAC-DRBG over the P-256 order), plus an idempotent no-op for an already-patched leaf (§1); round 4 adds PKCS#8 tolerance, a by-value already-patched test and a no-op write skip (§7). |
 | A10 H1 / H1b `att_char_wrap_diff` | Patch mode patched the leaf's attestation extension (705/706/718/719) but returned the real HAL's authorizations unchanged, so keystore2 stored — and `getKeyEntry` reported — the device's own levels against a certificate carrying the profile's; a symmetric key, which has no certificate, kept the device's levels next to the profile's on every EC key. | The same four tags are rewritten to the profile's in the returned `KeyCharacteristics` (patch mode: `PatchAttest`, and the `getKeyCharacteristics` read path) and on the symmetric forward paths (`generateKey`, `importKey`, `importWrappedKey`) (§2). |
+| A10 H3a `wrapped-key import` | Always forwarded to the real HAL, even when the wrapping key is one this TA minted (attested by the app's own attest key) — the real TEE holds no half of it and answered `INVALID_KEY_BLOB` (-33), the exact differential the probe flags. | A wrapping key with our blob marker is unwrapped in our TA (`teesim_km_import_wrapped_key`, §7); a real TEE wrapping key still forwards. |
 | A10 H4a `maxUsageCount` | 405 never lands in TEE-enforced (kmr-ta gates `UsageCountLimit` on `SecureStorage::Available`; this TA has no secure storage). | **Left alone on purpose** (§5). |
 
 ---
@@ -227,3 +231,95 @@ Changed files:
   already-patched leaf path in `patch_attestation`.
 * `rust/teesim-km/src/lib.rs` — `mod rfc6979;`.
 * `rust/teesim-km/Cargo.toml` — `sec1 = 0.7.3` (the version the vendored `kmr-common` already uses).
+---
+
+## 7. Round 4 — A10 H3a (wrapped-key import) and A7 hardening
+
+The first on-device run (M2007J3SG / apollo, Android 14, TEE KeyMint, no StrongBox, 2026-12-30) came
+back with Domain A at 2/2 detected and everything else clean:
+
+* `att_char_wrap_diff` H3a — `ctrl=true exp=false`: the control wrapped import (wrapping key minted
+  by the real TEE) succeeded and the experiment one failed with
+  `KeyStoreException(Failed to import wrapped key) ← KeyStoreException(Invalid key blob …
+  security_level.rs:895: In import_wr)` → `-33` from the HAL. H1 (`mis=0`), H1b (`mis=0`) and H4a
+  (`dir=-1/1 ak=-1/1`, symmetric) were already clean.
+* `att_sentinel_immutability` — `samePubKey=true`, `sentinelSignOk=true`, `certMutated=true`:
+  `leaf 3c6bcd6a23bf… → 1ce099737f12…` with the intermediate unchanged. The sentinel keypair did not
+  change, so something re-signed the stored leaf between the anchor run and the reading run.
+
+### 7.1 Why H3a failed
+
+The probe's experiment wrapping key (`hb_a10_wrap_exp`) is a `PURPOSE_WRAP_KEY` RSA key created with
+`setAttestKeyAlias("hb_a10_ak")` — the app's own attest key, which this module mints in the TA
+(`generateKey` → `IsAttestKeyRequest` → `Simulate`). So the router minted the wrapping key: its blob
+carries the `TEESIMkm` marker. `keystore2`'s `importWrappedKey` then handed that blob to the HAL as
+`wrapping_key_blob`, and the router forwarded the whole call to the real TEE (`importWrappedKey` was
+"always forwarded"), which holds no half of that key and answered `INVALID_KEY_BLOB` (-33). The
+control wrapping key is a real TEE key, which is why only the experiment leg failed — exactly the
+differential the probe reports as a hard issue.
+
+### 7.2 What changed
+
+* **`rust/teesim-km/src/ops.rs`** — `Ta::import_wrapped_key`: builds
+  `ImportWrappedKeyRequest { wrapped_key_data, wrapping_key_blob (marker stripped), masking_key,
+  unwrapping_params, password_sid, biometric_sid }` and runs it through the TA like every other
+  method (`Ta::perform` → `KeyMintTa::process` → `DeviceImportWrappedKey` → `import_wrapped_key`).
+  The unwrapped key is symmetric, so no certificate comes back; its blob is marked like every key
+  the TA mints.
+* **`rust/teesim-km/src/capi.rs` / `include/teesim_km.h`** — `teesim_km_import_wrapped_key`, the
+  flat C ABI for it (null byte pointers accepted with length 0, as keystore2 sends no masking key
+  and the TA falls back to its own check on the transport key length).
+* **`keymint/keymint_router.cpp`** — `importWrappedKey` now branches on `IsOurs(wrappingKeyBlob)`:
+  ours → unwrap in the TA (`t.ta`, else `WaitForDefaultTa(level_)`), `PatchTeeLevels` on the returned
+  authorizations, result marked; a real TEE wrapping key → forward to the real HAL as before (and
+  still level-patched). The comment above the method said the case was "not worth the surface"; it
+  now says why the two cases differ.
+* The TA's own `import_wrapped_key` validates the wrapping key's characteristics against the
+  `unwrapping_params` keystore2 sends (`check_rsa_wrapping_key_params`: purpose `WrapKey`, padding
+  OAEP, digest SHA-256) and takes the imported key's authorizations from the `KeyDescription` inside
+  the `SecureKeyWrapper` — the AOSP CTS layout the probe builds.
+
+### 7.3 A7 — why the leaf still moved, and what makes it stable now
+
+With deterministic ECDSA in place the leaf can only move if the signing itself was not
+deterministic, or if something re-wrote the stored chain. Three things are closed:
+
+* **The key parse now reads PKCS#8 as well as SEC1.** `rfc6979::private_scalar_bytes` tries SEC1
+  `EcPrivateKey`, then a PKCS#8 `PrivateKeyInfo` wrapper (the `privateKey` OCTET STRING is the SEC1
+  key), then a bare 32-byte scalar. A keybox whose EC key is wrapped in PKCS#8 — which the WebUI's
+  inspector already flags — used to fail the SEC1 parse and fall back to BoringSSL's random nonce,
+  which is exactly a per-run signature. The keybox inspector's warning says the TA reads SEC1 only;
+  the patch-mode signer now reads both, while the kmr-ta generation path is unchanged.
+* **The already-ours test compares values, not only bytes.** `resign::key_description_is_current`
+  reads the stored KeyDescription the same way `patch_key_description` does and checks that the five
+  elements the rewrite would write (root of trust + the four level tags) are already present with
+  the profile's values. Byte comparison is still the fast path; a leaf patched by an older build or
+  encoded with a detail the rewrite does not touch is now recognised as ours and returned
+  byte-for-byte instead of being signed a second time.
+* **`ReAttest` skips the write when the leaf is unchanged.** `ReAttest.run` compares the re-signed
+  leaf with the one it read (`leaf.contentEquals(key.leaf)`) and counts it as done without touching
+  keystore2's database — a stable key's chain is never rewritten, and no keystore2 owner-call is
+  made for a no-op.
+
+With all three, a re-attest over an already-patched leaf is a pure function of the leaf and the
+profile: same bytes in, same bytes out.
+
+### 7.4 Log lines to look for
+
+* `importWrappedKey: unwrapped in the TA (wrapping key ours, 0 cert(s)) …` — the H3a experiment leg
+  served by the TA instead of forwarded.
+* `patch_attestation: leaf is already ours …; returning it unchanged with N-cert chain` — the
+  idempotent path.
+* `ReAttest: key id=… already carries the profile's leaf; no write` — the no-op skip.
+* `sign_tbs: deterministic ECDSA failed (…); signing with a random nonce` — a warning that must not
+  appear; if it does, the keybox's EC key is in a shape the signer cannot parse (report the keybox
+  format).
+
+### 7.5 Changed files (round 4)
+
+* `keymint/keymint_router.cpp` — `importWrappedKey` ours-branch.
+* `rust/teesim-km/src/ops.rs` — `Ta::import_wrapped_key`.
+* `rust/teesim-km/src/capi.rs`, `rust/teesim-km/include/teesim_km.h` — `teesim_km_import_wrapped_key`.
+* `rust/teesim-km/src/rfc6979.rs` — SEC1 / PKCS#8 / raw-scalar key parsing.
+* `rust/teesim-km/src/resign.rs` — `key_description_is_current`, wired into the already-ours test.
+* `app/src/main/java/org/matrix/teesim/ReAttest.kt` — skip the write for an unchanged leaf.

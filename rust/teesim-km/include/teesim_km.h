@@ -139,6 +139,23 @@ int32_t teesim_km_import_key(Ta *ta, const KmParam *params, size_t n_params,
                              const uint8_t *ak_issuer, size_t ak_issuer_len,
                              TsCreationResult **out);
 
+// importWrappedKey: unwrap `wrapped_key_data` with the wrapping key whose blob is
+// `wrapping_key_blob` (one of this TA's own, marked blobs) and mint the unwrapped key here. The
+// result carries no certificate (the unwrapped key is symmetric); its key blob is marked. A null
+// byte pointer is accepted with a length of 0.
+int32_t teesim_km_import_wrapped_key(Ta *ta,
+                                     const uint8_t *wrapped_key_data,
+                                     size_t wrapped_key_data_len,
+                                     const uint8_t *wrapping_key_blob,
+                                     size_t wrapping_key_blob_len,
+                                     const uint8_t *masking_key,
+                                     size_t masking_key_len,
+                                     const KmParam *unwrapping_params,
+                                     size_t n_unwrapping_params,
+                                     int64_t password_sid,
+                                     int64_t biometric_sid,
+                                     TsCreationResult **out);
+
 void teesim_km_result_key_blob(const TsCreationResult *res, const uint8_t **ptr, size_t *len);
 size_t teesim_km_result_num_certs(const TsCreationResult *res);
 void teesim_km_result_cert(const TsCreationResult *res, size_t i, const uint8_t **ptr, size_t *len);

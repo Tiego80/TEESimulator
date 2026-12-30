@@ -150,14 +150,16 @@ impl Ta {
         // A leaf this TA re-signed is already ours, and re-signing it again would compound the
         // rewrite: the second pass would read the profile's own level values back as the real
         // hardware's. Two things say so, and both are free of state: the leaf's issuer is the
-        // keybox batch subject (the real hardware never issues under it), and the rewrite is a
-        // no-op — the KeyDescription already carries the profile's root of trust and levels, so
-        // re-applying it reproduces the extension byte for byte. A real device leaf whose issuer
-        // happened to match would fail the second test and be patched as usual; a keybox rotation
-        // fails the first and is re-signed under the new keybox. Hand the leaf back byte-for-byte
-        // over the chain the first patch stored (Honeypot A7 anchors the leaf and its signature).
+        // keybox batch subject (the real hardware never issues under it), and the KeyDescription
+        // already carries the profile's root of trust and levels — either byte-for-byte (the
+        // re-encoding is a no-op) or, when some unrelated field is encoded differently, by value
+        // (`key_description_is_current`). A real device leaf whose issuer happened to match would
+        // fail the second test and be patched as usual; a keybox rotation fails the first and is
+        // re-signed under the new keybox. Hand the leaf back byte-for-byte over the chain the first
+        // patch stored (Honeypot A7 anchors the leaf and its signature).
         if tbs.issuer == batch_leaf.tbs_certificate.subject &&
-            patched == ext.extn_value.as_bytes()
+            (patched == ext.extn_value.as_bytes() ||
+             key_description_is_current(ext.extn_value.as_bytes(), &overrides))
         {
             let mut chain = Vec::with_capacity(1 + batch_chain.len());
             chain.push(leaf.to_vec());
@@ -378,6 +380,59 @@ fn patch_key_description(key_desc: &[u8], ov: &PatchOverrides) -> Result<Vec<u8>
     body.extend_from_slice(&tlv(&[0x30], &sw));
     body.extend_from_slice(&tlv(&[0x30], &hw));
     Ok(tlv(&[0x30], &body))
+}
+
+/// True when `key_desc` already carries the profile's root of trust and four level values — the
+/// semantic half of the "already ours" test in `patch_attestation`. The stored KeyDescription is
+/// read the same way `patch_key_description` reads it, and each of the five elements the rewrite
+/// would write is compared by value: a leaf this TA patched is recognised even where its stored
+/// encoding differs from ours in a detail the rewrite does not touch.
+fn key_description_is_current(key_desc: &[u8], ov: &PatchOverrides) -> bool {
+    let want = [
+        (TAG_ROOT_OF_TRUST, tlv(&context_tag(TAG_ROOT_OF_TRUST), ov.root_of_trust)),
+        (TAG_OS_VERSION, explicit_integer(TAG_OS_VERSION, ov.os_version)),
+        (TAG_OS_PATCHLEVEL, explicit_integer(TAG_OS_PATCHLEVEL, ov.os_patchlevel)),
+        (TAG_VENDOR_PATCHLEVEL, explicit_integer(TAG_VENDOR_PATCHLEVEL, ov.vendor_patchlevel)),
+        (TAG_BOOT_PATCHLEVEL, explicit_integer(TAG_BOOT_PATCHLEVEL, ov.boot_patchlevel)),
+    ];
+    let Ok(top) = read_elem(key_desc) else {
+        return false;
+    };
+    if top.tag != [0x30] {
+        return false;
+    }
+    let Ok(fields) = split_elems(top.value) else {
+        return false;
+    };
+    if fields.len() != 8 {
+        return false;
+    }
+    let Ok(hw) = read_list(fields[7]) else {
+        return false;
+    };
+    let mut present: Vec<(u32, &[u8])> = Vec::new();
+    let mut rest = hw;
+    while !rest.is_empty() {
+        let Ok(e) = read_elem(rest) else {
+            return false;
+        };
+        if let Some(n) = context_tag_number(e.tag) {
+            present.push((n, e.value));
+        }
+        rest = &rest[e.total..];
+    }
+    for (tag, elem) in &want {
+        let Ok(w) = read_elem(elem) else {
+            return false;
+        };
+        let Some((_, v)) = present.iter().find(|(n, _)| n == tag) else {
+            return false;
+        };
+        if *v != w.value {
+            return false;
+        }
+    }
+    true
 }
 
 /// The element bytes (content) of an `AuthorizationList` SEQUENCE.

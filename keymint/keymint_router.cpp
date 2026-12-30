@@ -1439,10 +1439,11 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
     ForwardGuard g;
     return real_ ? real_->addRngEntropy(data) : ndk::ScopedAStatus::ok();
   }
-  // Wrapped-key import is always forwarded to the real HAL, even for a target app: the result is a
-  // real, unmarked blob whose later operations forward to real hardware, so it is never re-rooted
-  // under the keybox. Simulating it would mean unwrapping with the wrapping key inside our TA, which
-  // we only hold if that wrapping key was itself minted by us — a rare case not worth the surface.
+  // Wrapped-key import is forwarded to the real HAL when the wrapping key is the real TEE's: the
+  // result is then a real, unmarked blob whose later operations forward to real hardware, so it is
+  // never re-rooted under the keybox. When the wrapping key is one this TA minted (a wrapping key
+  // attested by the app's own attest key, which the router mints in the TA), the real TEE holds no
+  // half of it and can only answer INVALID_KEY_BLOB, so that case is unwrapped in our TA instead.
   ndk::ScopedAStatus importWrappedKey(const std::vector<uint8_t>& wrappedKeyData,
                                       const std::vector<uint8_t>& wrappingKeyBlob,
                                       const std::vector<uint8_t>& maskingKey,
@@ -1451,10 +1452,36 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
                                       KeyCreationResult* out) override {
     LogContext lc_(RequestCtx());
     // The unwrapped key is symmetric, so it carries no certificate: its authorizations are the only
-    // levels it ever reports, and a target app's must be its profile's (A10 H1b). Forwarded whole
-    // otherwise — the wrapping key may be the real TEE's, and nothing here can re-root it.
+    // levels it ever reports, and a target app's must be its profile's (A10 H1b).
     const RequestTarget t =
         ProfileForRequest(std::vector<KeyParameter>{}, AIBinder_getCallingUid(), level_);
+    // A wrapping key THIS TA minted can only be unwrapped here. The real TEE holds no half of it, so
+    // forwarding answered INVALID_KEY_BLOB (-33) — the app had asked for a perfectly valid import of
+    // a key it wrapped under a wrapping key it had just been given (A10 H3a: the wrapping key is
+    // attested by the app's own attest key, which the router mints in the TA). The wrapped data is
+    // keystore2's own SecureKeyWrapper blob and the unwrapped key comes back symmetric and marked.
+    if (IsOurs(wrappingKeyBlob)) {
+      TaPtr ta = t.ta ? t.ta : WaitForDefaultTa(level_);
+      if (!ta) return NoTa(__func__);
+      auto km = ToKmVec(unwrappingParams);
+      TsCreationResult* res = nullptr;
+      int32_t rc = teesim_km_import_wrapped_key(
+          ta.get(), wrappedKeyData.data(), wrappedKeyData.size(), wrappingKeyBlob.data(),
+          wrappingKeyBlob.size(), maskingKey.data(), maskingKey.size(), km.data(), km.size(),
+          passwordSid, biometricSid, &res);
+      if (rc != 0) {
+        LOGW("importWrappedKey: FAILED in the TA: rc=%d(%s)", rc, teesim_km_err_name(rc));
+        return Status(rc);
+      }
+      FillCreationResult(res, out);
+      teesim_km_free_result(res);
+      if (t.ta) PatchTeeLevels(t.levels, &out->keyCharacteristics);
+      LOGI("importWrappedKey: unwrapped in the TA (wrapping key ours, %zu cert(s)), key=%s "
+           "blob_len=%zu chars=%zu",
+           out->certificateChain.size(), BlobTag(out->keyBlob).c_str(), out->keyBlob.size(),
+           out->keyCharacteristics.size());
+      return ndk::ScopedAStatus::ok();
+    }
     ForwardGuard g;
     if (!real_) return NoRealHal(__func__);
     auto st = real_->importWrappedKey(wrappedKeyData, wrappingKeyBlob, maskingKey, unwrappingParams,

@@ -107,6 +107,17 @@ object ReAttest {
             if (chain.isEmpty()) continue
             // keystore2 stores the leaf (CERT) and the rest of the chain (CERT_CHAIN) separately.
             val leaf = chain[0]
+            // A key whose stored leaf the re-sign returned byte-for-byte needs no write at all: the
+            // certificate the app reads is already the one this profile's keybox signs, so rewriting
+            // it would only churn keystore2's database. This is what makes a re-attest of a stable
+            // key a no-op — Honeypot A7 anchors the leaf and its signature across runs.
+            if (leaf.contentEquals(key.leaf)) {
+                done++
+                SystemLogger.info(
+                    "ReAttest: key id=${key.id} uid=${key.uid} already carries the profile's leaf; no write"
+                )
+                continue
+            }
             val rest = concatFrom(chain, 1)
             // Try the keystore2 API first, as the key's OWNER (the helper seteuid's): keystore2
             // gates the update on the caller's effective uid, so re-rooting another app's key means

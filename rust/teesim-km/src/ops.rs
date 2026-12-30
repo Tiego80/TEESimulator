@@ -16,7 +16,8 @@ use kmr_wire::{
     Code, DeleteKeyRequest, DeleteKeyResponse, EarlyBootEndedRequest, EarlyBootEndedResponse,
     FinishRequest, FinishResponse, GenerateKeyRequest, GenerateKeyResponse,
     GetKeyCharacteristicsRequest, GetKeyCharacteristicsResponse, ImportKeyRequest, ImportKeyResponse,
-    InternalBeginResult, KeyMintOperation, SetAdditionalAttestationInfoRequest,
+    ImportWrappedKeyRequest, ImportWrappedKeyResponse, InternalBeginResult, KeyMintOperation,
+    SetAdditionalAttestationInfoRequest,
     SetAdditionalAttestationInfoResponse, UpdateAadRequest, UpdateAadResponse, UpdateRequest,
     UpdateResponse, UpgradeKeyRequest, UpgradeKeyResponse,
 };
@@ -106,6 +107,38 @@ impl Ta {
         let ret = resp?.ret;
         crate::resign::log_chain("import_key result", &ret.certificate_chain);
         Ok(marked_result(ret))
+    }
+
+    /// importWrappedKey. `wrapping_key_blob` is a marked blob (the wrapping key was minted by this
+    /// TA); the key blob of the unwrapped key comes back marked too. The unwrapped key is symmetric
+    /// and carries no certificate, so the chain is empty — its authorizations are its only face.
+    pub fn import_wrapped_key(
+        &mut self,
+        wrapped_key_data: Vec<u8>,
+        wrapping_key_blob: &[u8],
+        masking_key: Vec<u8>,
+        unwrapping_params: Vec<KeyParam>,
+        password_sid: i64,
+        biometric_sid: i64,
+    ) -> Result<KeyCreationResult, OpError> {
+        log::debug!(
+            "import_wrapped_key: wrapped_len={}, wrapping_blob_len={}, masking_len={}, \
+             params={}, pwsid={password_sid}, biosid={biometric_sid}, security_level={:?}",
+            wrapped_key_data.len(),
+            wrapping_key_blob.len(),
+            masking_key.len(),
+            unwrapping_params.len(),
+            self.inner.security_level()
+        );
+        let resp: ImportWrappedKeyResponse = self.perform(ImportWrappedKeyRequest {
+            wrapped_key_data,
+            wrapping_key_blob: strip_marker(wrapping_key_blob).to_vec(),
+            masking_key,
+            unwrapping_params,
+            password_sid,
+            biometric_sid,
+        })?;
+        Ok(marked_result(resp.ret))
     }
 
     /// begin. `key_blob` is a marked blob; the marker is stripped before use.

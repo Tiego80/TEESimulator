@@ -320,6 +320,93 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Result<Vec<u8>, OpError> {
 
 // --- the signature ---------------------------------------------------------------------------
 
+/// One parsed DER TLV: its tag bytes, its value bytes, and the total encoded length.
+struct Tlv<'a> {
+    tag: &'a [u8],
+    value: &'a [u8],
+    total: usize,
+}
+
+/// Parse the leading DER TLV of `input`, supporting multi-byte tags and long-form lengths.
+fn tlv_read(input: &[u8]) -> Option<Tlv<'_>> {
+    if input.is_empty() {
+        return None;
+    }
+    let mut i = 1;
+    if input[0] & 0x1f == 0x1f {
+        loop {
+            let b = *input.get(i)?;
+            i += 1;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+    }
+    let tag = &input[..i];
+    let l0 = *input.get(i)?;
+    i += 1;
+    let len = if l0 & 0x80 == 0 {
+        l0 as usize
+    } else {
+        let n = (l0 & 0x7f) as usize;
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut v = 0usize;
+        for _ in 0..n {
+            v = (v << 8) | *input.get(i)? as usize;
+            i += 1;
+        }
+        v
+    };
+    let end = i.checked_add(len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some(Tlv { tag, value: &input[i..end], total: end })
+}
+
+/// The SEC1 `ECPrivateKey` inside a PKCS#8 `PrivateKeyInfo` wrapper when `der` is one.
+///
+/// `PrivateKeyInfo ::= SEQUENCE { version INTEGER, privateKeyAlgorithm AlgorithmIdentifier,
+/// privateKey OCTET STRING, … }` — the SEC1 key is the content of that OCTET STRING. The two
+/// fields before it are skipped by position; a keybox whose EC key is wrapped this way (the WebUI
+/// inspector flags it as PKCS#8) must still sign deterministically, or a re-attested leaf's
+/// signature would be a fresh random one and A7's anchor would move.
+fn pkcs8_inner_sec1(der: &[u8]) -> Option<Vec<u8>> {
+    let top = tlv_read(der)?;
+    if top.tag != [0x30] {
+        return None;
+    }
+    let mut rest = top.value;
+    for _ in 0..2 {
+        let e = tlv_read(rest)?;
+        rest = &rest[e.total..];
+    }
+    let key = tlv_read(rest)?;
+    if key.tag != [0x04] {
+        return None;
+    }
+    Some(key.value.to_vec())
+}
+
+/// The raw private scalar bytes for `der`, which may be SEC1 DER, PKCS#8 DER wrapping one, or — as a
+/// last resort — a bare 32-byte scalar with no DER at all. `None` when none of the three read.
+fn private_scalar_bytes(der: &[u8]) -> Option<Vec<u8>> {
+    if let Ok(k) = EcPrivateKey::from_der(der) {
+        return Some(k.private_key);
+    }
+    if let Some(inner) = pkcs8_inner_sec1(der) {
+        if let Ok(k) = EcPrivateKey::from_der(&inner) {
+            return Some(k.private_key);
+        }
+    }
+    if der.len() == QLEN_BYTES {
+        return Some(der.to_vec());
+    }
+    None
+}
+
 /// The raw private scalar from the SEC1 `ECPrivateKey`, normalised to exactly 32 bytes: SEC1 gives
 /// the scalar's big-endian bytes with no padding guarantee (a leading zero byte may be present or
 /// absent), and a key that carries its public point sometimes prefixes that point with `0x04`.
@@ -388,12 +475,13 @@ fn encode_sig(r: &Bn, s: &Bn, n: &Bn, ctx: &Ctx) -> Result<Vec<u8>, OpError> {
 /// is exactly 32 bytes and one HMAC block yields a whole candidate `k` — the general case's loop
 /// over blocks collapses to a single step here.
 pub(crate) fn ecdsa_p256_sha256_der(d_pkcs8: &[u8], msg: &[u8]) -> Result<Vec<u8>, OpError> {
-    let key = EcPrivateKey::from_der(d_pkcs8)
-        .map_err(|e| err(&format!("parse SEC1 EC private key: {e:?}")))?;
+    let key = private_scalar_bytes(d_pkcs8).ok_or_else(|| {
+        err("parse EC private key: not SEC1 DER, PKCS#8 DER, or a 32-byte scalar")
+    })?;
     let ctx = Ctx::new()?;
     let (group, n) = Group::p256(&ctx)?;
 
-    let d = Bn::from_be(&normalize_scalar(key.private_key)?)?;
+    let d = Bn::from_be(&normalize_scalar(&key)?)?;
 
     // h1 = H(m); RFC 6979 uses it reduced mod q (bits2octets).
     let h = sha256(msg)?;
