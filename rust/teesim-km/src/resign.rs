@@ -15,10 +15,10 @@
 // patch levels — that x509-cert cannot reach because they live under high-number context tags).
 // Signing reuses the same BoringSSL backend and keybox key that generation uses.
 
-use crate::{Ta, OpError};
-use kmr_common::crypto::{rsa, AccumulatingOperation, Ec, KeyMaterial, Rsa, Sha256};
+use crate::{rfc6979, Ta, OpError};
+use kmr_common::crypto::{ec, rsa, AccumulatingOperation, Ec, KeyMaterial, OpaqueOr, Rsa, Sha256};
 use kmr_crypto_boring::{ec::BoringEc, rsa::BoringRsa, sha256::BoringSha256};
-use kmr_wire::keymint::Digest;
+use kmr_wire::keymint::{Digest, EcCurve};
 use kmr_wire::types::AttestationIdInfo;
 use x509_cert::der::asn1::{BitString, ObjectIdentifier, OctetString};
 use x509_cert::der::{Decode, Encode};
@@ -146,6 +146,30 @@ impl Ta {
             attestation_ids: self.attestation_ids.as_ref(),
         };
         let patched = patch_key_description(ext.extn_value.as_bytes(), &overrides)?;
+
+        // A leaf this TA re-signed is already ours, and re-signing it again would compound the
+        // rewrite: the second pass would read the profile's own level values back as the real
+        // hardware's. Two things say so, and both are free of state: the leaf's issuer is the
+        // keybox batch subject (the real hardware never issues under it), and the rewrite is a
+        // no-op — the KeyDescription already carries the profile's root of trust and levels, so
+        // re-applying it reproduces the extension byte for byte. A real device leaf whose issuer
+        // happened to match would fail the second test and be patched as usual; a keybox rotation
+        // fails the first and is re-signed under the new keybox. Hand the leaf back byte-for-byte
+        // over the chain the first patch stored (Honeypot A7 anchors the leaf and its signature).
+        if tbs.issuer == batch_leaf.tbs_certificate.subject &&
+            patched == ext.extn_value.as_bytes()
+        {
+            let mut chain = Vec::with_capacity(1 + batch_chain.len());
+            chain.push(leaf.to_vec());
+            chain.extend(batch_chain.iter().map(|c| c.encoded_certificate.clone()));
+            log::debug!(
+                "patch_attestation: leaf is already ours (issuer is the keybox batch subject and the "
+                "key description is already the profile's); returning it unchanged with {}-cert chain",
+                chain.len()
+            );
+            return Ok(chain);
+        }
+
         ext.extn_value = OctetString::new(patched).map_err(wrap("rewrap key description"))?;
 
         // Re-root the leaf at the keybox and re-sign the modified tbsCertificate.
@@ -178,15 +202,35 @@ impl Ta {
         Ok(chain)
     }
 
-    /// Sign `tbs` with the keybox batch key using the same modes as kmr-ta's own cert signing
-    /// (ECDSA/SHA-256 or RSASSA-PKCS1-v1_5/SHA-256).
+    /// Sign `tbs` with the keybox batch key in the same modes kmr-ta's own cert signing uses
+    /// (ECDSA/SHA-256 or RSASSA-PKCS1-v1_5/SHA-256), with one difference: ECDSA uses a
+    /// deterministic nonce (RFC 6979) rather than BoringSSL's fresh random one, so that the same
+    /// leaf signed by the same keybox key twice yields the same signature — a re-attested key's
+    /// chain is byte-identical across runs (Honeypot A7). RSA PKCS#1 v1.5 is deterministic already.
     fn sign_tbs(&self, is_ec: bool, key: KeyMaterial, tbs: &[u8]) -> Result<Vec<u8>, OpError> {
         let run = |mut op: Box<dyn AccumulatingOperation>| -> Result<Vec<u8>, OpError> {
             op.update(tbs).map_err(wrap("sign update"))?;
             op.finish().map_err(wrap("sign finish"))
         };
         match key {
-            KeyMaterial::Ec(_, _, k) if is_ec => {
+            KeyMaterial::Ec(curve, _, k) if is_ec => {
+                // The P-256 keyboxes get the deterministic signature. Any other curve (and an
+                // opaque key whose scalar this process cannot read) keeps the backend's random
+                // nonce: still a correct signature, just not a reproducible one.
+                let sec1 = match (curve, &k) {
+                    (EcCurve::P256, OpaqueOr::Explicit(ec::Key::P256(nist_key))) => Some(&nist_key.0),
+                    _ => None,
+                };
+                if let Some(sec1) = sec1 {
+                    match rfc6979::ecdsa_p256_sha256_der(sec1, tbs) {
+                        Ok(sig) => return Ok(sig),
+                        // OpError carries no Display impl; the message is the whole of it.
+                        Err(e) => log::warn!(
+                            "sign_tbs: deterministic ECDSA failed ({}); signing with a random nonce",
+                            e.msg
+                        ),
+                    }
+                }
                 run(BoringEc::default().begin_sign(k, Digest::Sha256).map_err(wrap("ec begin_sign"))?)
             }
             KeyMaterial::Rsa(k) if !is_ec => run(

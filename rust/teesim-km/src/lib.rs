@@ -20,6 +20,7 @@ mod device;
 pub mod ffi;
 mod ops;
 mod resign;
+mod rfc6979;
 
 use kmr_common::crypto;
 use kmr_crypto_boring::{

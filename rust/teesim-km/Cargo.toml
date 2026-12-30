@@ -32,3 +32,8 @@ base64 = "0.22"
 # X.509 assembly for patch mode: re-signing the real hardware attestation leaf under the keybox.
 # Pinned to the versions the vendored kmr-ta/kmr-common already use; x509-cert re-exports der/spki.
 x509-cert = "0.2"
+
+# Deterministic ECDSA for that signing (rfc6979.rs). The same sec1 the vendored kmr-common uses, so
+# it resolves to the one crate the workspace already builds; it parses the SEC1 private key the
+# kmr-ta key wraps.
+sec1 = { version = "0.7.3", features = ["alloc", "der", "pkcs8"] }

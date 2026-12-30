@@ -61,6 +61,18 @@ struct TargetPackage {
   int32_t user_id = 0;
 };
 
+// The OS version and three patch levels a profile attests: the same four values its TAs carry
+// (`TaConfig.os_version` …) and that patch mode writes into a real leaf's attestation extension
+// (resign.rs). Kept out here because the certificate is only half of what an app reads: keystore2
+// stores the authorizations generateKey returned and reports them back through getKeyEntry, so a
+// patched key's KeyCharacteristics must carry the profile's four numbers too or the two disagree.
+struct ProfileLevels {
+  uint32_t os_version = 0;
+  uint32_t os_patchlevel = 0;
+  uint32_t vendor_patchlevel = 0;
+  uint32_t boot_patchlevel = 0;
+};
+
 // A configured profile: its per-level TAs, the package names routed to it, and whether it patches the
 // real hardware attestation (patch mode) or mints the whole key in the TA (generation mode).
 struct Profile {
@@ -76,6 +88,8 @@ struct Profile {
   // auto-included one. Only used to name the caller in the log — routing never reads it.
   std::vector<std::string> uid_names;
   bool patch_mode = false;
+  // The attested OS version and patch levels (see ProfileLevels).
+  ProfileLevels levels;
 
   // The TA that serves requests arriving at `level`. Software-level KeyMint is never wrapped, so any
   // non-StrongBox level maps to the TrustedEnvironment instance.
@@ -185,7 +199,23 @@ struct RequestTarget {
   // The profile's id, for the log: on a device with more than one profile it says which keybox
   // signed a chain.
   std::string id;
+  // The matched profile's attested levels, copied under the config lock so they outlive the swap
+  // (see ProfileLevels). Patch mode rewrites a real key's authorizations to these, exactly as it
+  // rewrites the certificate's.
+  ProfileLevels levels;
 };
+
+// The routing answer for one configured profile: its TA for `level`, its mode, its id, and its
+// attested levels. Copied out of the profile (not referenced) because the live profile set is
+// swapped under g_cfg_mu while this outlives the lock.
+RequestTarget TargetFor(const Profile& prof, SecurityLevel level) {
+  RequestTarget t;
+  t.ta = prof.TaFor(level);
+  t.patch_mode = prof.patch_mode;
+  t.id = prof.id;
+  t.levels = prof.levels;
+  return t;
+}
 
 RequestTarget ProfileForRequest(const std::vector<KeyParameter>& params, uid_t caller_uid,
                                 SecurityLevel level) {
@@ -215,7 +245,7 @@ RequestTarget ProfileForRequest(const std::vector<KeyParameter>& params, uid_t c
                pkg.name.c_str(), prof.id.c_str(), pkg.user_id, caller_user);
           continue;
         }
-        return {prof.TaFor(level), prof.patch_mode, prof.id};
+        return TargetFor(prof, level);
       }
     }
   }
@@ -225,7 +255,7 @@ RequestTarget ProfileForRequest(const std::vector<KeyParameter>& params, uid_t c
   if (caller_uid != static_cast<uid_t>(-1)) {
     for (const auto& prof : g_profiles) {
       for (int32_t uid : prof.uids) {
-        if (static_cast<uid_t>(uid) == caller_uid) return {prof.TaFor(level), prof.patch_mode, prof.id};
+        if (static_cast<uid_t>(uid) == caller_uid) return TargetFor(prof, level);
       }
     }
   }
@@ -595,6 +625,67 @@ bool HasAttestationChallenge(const std::vector<KeyParameter>& params) {
     if (p.tag == Tag::ATTESTATION_CHALLENGE) return true;
   }
   return false;
+}
+
+// --- authorizations (KeyCharacteristics) level patching ----------------------
+
+// The four security-level tags patch mode rewrites into a real leaf's attestation extension, and
+// the same four kmr-ta adds at the hardware level of every key it mints (`add_keymint_tags`): the OS
+// version and the three patch levels. A real device's certificate and its KeyCharacteristics agree
+// on these; in patch mode the certificate says the profile's while the KeyCharacteristics that
+// generateKey returned still say the real TEE's, so keystore2 would store — and getKeyEntry report
+// — the device's own numbers against a certificate carrying the profile's (A10 H1), and a symmetric
+// key, which has no certificate to patch at all, would keep the device's numbers next to the
+// profile's on every EC key (A10 H1b). This rewrites the four tags in place, and appends any the
+// real HAL omitted so the authorizations always carry all four the patched certificate does
+// (resign.rs inserts the same set, in the same ascending tag order, into the KeyDescription).
+// Rewrite the four level tags at the hardware level of `chars` to the profile's values. Only the
+// TrustedEnvironment and StrongBox entries are touched: on a real device the Keystore/Software
+// authorizations never carry these tags, and the certificate's sw_enforced list does not either.
+void PatchTeeLevels(const ProfileLevels& lv, std::vector<KeyCharacteristics>* chars) {
+  if (!chars) return;
+  const Tag tags[4] = {Tag::OS_VERSION, Tag::OS_PATCHLEVEL, Tag::VENDOR_PATCHLEVEL,
+                       Tag::BOOT_PATCHLEVEL};
+  const int32_t values[4] = {static_cast<int32_t>(lv.os_version),
+                             static_cast<int32_t>(lv.os_patchlevel),
+                             static_cast<int32_t>(lv.vendor_patchlevel),
+                             static_cast<int32_t>(lv.boot_patchlevel)};
+  for (auto& kc : *chars) {
+    if (kc.securityLevel != SecurityLevel::TRUSTED_ENVIRONMENT &&
+        kc.securityLevel != SecurityLevel::STRONGBOX) {
+      continue;
+    }
+    std::vector<KeyParameter> out;
+    out.reserve(kc.authorizations.size() + 4);
+    bool seen[4] = {false, false, false, false};
+    for (const auto& p : kc.authorizations) {
+      int hit = -1;
+      for (int i = 0; i < 4; ++i) {
+        if (p.tag == tags[i]) {
+          hit = i;
+          break;
+        }
+      }
+      if (hit < 0) {
+        out.push_back(p);
+        continue;
+      }
+      if (seen[hit]) continue;  // a duplicate of a tag we own: drop it
+      seen[hit] = true;
+      KeyParameter kp;
+      kp.tag = tags[hit];
+      kp.value.set<KeyParameterValue::integer>(values[hit]);
+      out.push_back(std::move(kp));
+    }
+    for (int i = 0; i < 4; ++i) {
+      if (seen[i]) continue;
+      KeyParameter kp;
+      kp.tag = tags[i];
+      kp.value.set<KeyParameterValue::integer>(values[i]);
+      out.push_back(std::move(kp));
+    }
+    kc.authorizations = std::move(out);
+  }
 }
 
 // --- auth / timestamp token marshalling --------------------------------------
@@ -1017,8 +1108,13 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
              "real TEE)");
         ForwardGuard g;
         auto st = real_->generateKey(keyParams, attestationKey, out);
-        if (!st.isOk())
+        if (!st.isOk()) {
           LOGW("generateKey: FAILED in the real HAL (symmetric): %s", StatusDesc(st).c_str());
+        } else {
+          // A symmetric key has no certificate, so its authorizations are all an app sees of the
+          // levels: they carry the profile's, the same four the certificate of an EC key does.
+          PatchTeeLevels(t.levels, &out->keyCharacteristics);
+        }
         return st;
       }
       return NoRealHal(__func__);
@@ -1079,7 +1175,7 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
     // No attest key. Patch mode re-roots the real hardware leaf under the keybox; a StrongBox that cannot
     // attest (g_strongbox_ok=false), or no real HAL, generates instead.
     if (t.patch_mode && real_ && (level_ != SecurityLevel::STRONGBOX || g_strongbox_ok)) {
-      return PatchAttest(t.ta.get(), keyParams, out);
+      return PatchAttest(t, keyParams, out);
     }
     return Simulate(t.ta.get(), keyParams, attestationKey, out);
   }
@@ -1123,8 +1219,12 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
              "real TEE)");
         ForwardGuard g;
         auto st = real_->importKey(keyParams, keyFormat, keyData, attestationKey, out);
-        if (!st.isOk())
+        if (!st.isOk()) {
           LOGW("importKey: FAILED in the real HAL (symmetric): %s", StatusDesc(st).c_str());
+        } else {
+          // As in generateKey: no certificate, so the authorizations are the only levels to agree.
+          PatchTeeLevels(t.levels, &out->keyCharacteristics);
+        }
         return st;
       }
       return NoRealHal(__func__);
@@ -1288,8 +1388,17 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
          keyBlob.size(), IsOurs(keyBlob));
     if (!IsOurs(keyBlob)) {
       if (real_) {
+        // A patched key keeps its real hardware blob, so its authorizations come back from the real
+        // TEE. The certificate the app reads carries the profile's four level tags, so the
+        // authorizations must say the same: this is the KeyMint-side half of the one level policy
+        // (A10 H1), and the caller's profile is the one that patched the key. A request that names
+        // no target (no app-id, an unknown uid) is not ours to rewrite.
+        const RequestTarget t =
+            ProfileForRequest(std::vector<KeyParameter>{}, AIBinder_getCallingUid(), level_);
         ForwardGuard g;
-        return real_->getKeyCharacteristics(keyBlob, appId, appData, out);
+        auto st = real_->getKeyCharacteristics(keyBlob, appId, appData, out);
+        if (st.isOk() && t.ta) PatchTeeLevels(t.levels, out);
+        return st;
       }
       return NoRealHal(__func__);
     }
@@ -1341,10 +1450,17 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
                                       int64_t passwordSid, int64_t biometricSid,
                                       KeyCreationResult* out) override {
     LogContext lc_(RequestCtx());
+    // The unwrapped key is symmetric, so it carries no certificate: its authorizations are the only
+    // levels it ever reports, and a target app's must be its profile's (A10 H1b). Forwarded whole
+    // otherwise — the wrapping key may be the real TEE's, and nothing here can re-root it.
+    const RequestTarget t =
+        ProfileForRequest(std::vector<KeyParameter>{}, AIBinder_getCallingUid(), level_);
     ForwardGuard g;
-    return real_ ? real_->importWrappedKey(wrappedKeyData, wrappingKeyBlob, maskingKey,
-                                           unwrappingParams, passwordSid, biometricSid, out)
-                 : NoRealHal(__func__);
+    if (!real_) return NoRealHal(__func__);
+    auto st = real_->importWrappedKey(wrappedKeyData, wrappingKeyBlob, maskingKey, unwrappingParams,
+                                      passwordSid, biometricSid, out);
+    if (st.isOk() && t.ta) PatchTeeLevels(t.levels, &out->keyCharacteristics);
+    return st;
   }
   ndk::ScopedAStatus deleteAllKeys() override {
     LogContext lc_(RequestCtx());
@@ -1447,8 +1563,9 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
   // key blob and re-sign only the attestation chain under the keybox, with the root of trust patched
   // to locked/Verified. The kept blob is unmarked, so later operations on the key forward to the real
   // HAL. Falls back to generation only if the real HAL declines outright or the re-signing fails.
-  ndk::ScopedAStatus PatchAttest(::Ta* ta, const std::vector<KeyParameter>& keyParams,
+  ndk::ScopedAStatus PatchAttest(const RequestTarget& t, const std::vector<KeyParameter>& keyParams,
                                  KeyCreationResult* out) {
+    ::Ta* ta = t.ta.get();
     KeyCreationResult real;
     Elapsed real_el;
     {
@@ -1485,6 +1602,11 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
                                                           : "no attestation challenge in the request";
       const size_t n_certs = real.certificateChain.size();
       *out = std::move(real);
+      // No certificate was attested, so there is no extension to agree with — but the authorizations
+      // keystore2 stores and getKeyEntry reports are what an app sees of the levels, and every
+      // attested key of this profile reports the profile's. A symmetric key has no other face to
+      // check, so this is the whole of the level policy for it (A10 H1b).
+      PatchTeeLevels(t.levels, &out->keyCharacteristics);
       LOGI("PatchAttest: %s (nothing to attest); keeping the real key key=%s blob_len=%zu certs=%zu "
            "real=%llums",
            nothing, BlobTag(out->keyBlob).c_str(), out->keyBlob.size(), n_certs, real_ms);
@@ -1504,9 +1626,14 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
       return Simulate(ta, keyParams, std::nullopt, out);
     }
     // Keep the real hardware key blob and characteristics; swap in the keybox-rooted, RoT-patched
-    // chain we just built.
+    // chain we just built. The characteristics' four level tags are rewritten to the profile's
+    // first: the patched leaf's attestation extension now carries the profile's OS version and
+    // patch levels, and keystore2 stores — and reports through getKeyEntry — exactly the
+    // authorizations generateKey returned, so leaving the real TEE's here would hand an app a
+    // certificate and a KeyCharacteristics that disagree (A10 H1).
     out->keyBlob = real.keyBlob;
     out->keyCharacteristics = std::move(real.keyCharacteristics);
+    PatchTeeLevels(t.levels, &out->keyCharacteristics);
     size_t n = teesim_km_result_num_certs(res);
     out->certificateChain.resize(n);
     for (size_t i = 0; i < n; ++i) {
@@ -1642,6 +1769,12 @@ extern "C" bool teesim_cfg_add_profile(const TsProfile* p) {
   prof.ta_tee = WrapTa(ta_tee);
   prof.ta_strongbox = WrapTa(ta_sb);
   prof.patch_mode = p->mode && std::string(p->mode) == "patch";
+  // The four level values the profile's TAs attested with, kept so a patched key's authorizations
+  // can be rewritten to the same numbers its certificate carries (see PatchTeeLevels).
+  prof.levels.os_version = p->os_version;
+  prof.levels.os_patchlevel = p->os_patchlevel;
+  prof.levels.vendor_patchlevel = p->vendor_patchlevel;
+  prof.levels.boot_patchlevel = p->boot_patchlevel;
   // Seed both instances with the device-wide MODULE_HASH so a generation-mode key either mints carries
   // the tag, independent of keystore2's one-shot delivery. Prefer keystore2's captured bytes; fall
   // back to the daemon's computed value when we never saw that call. The reference TA emits the tag
