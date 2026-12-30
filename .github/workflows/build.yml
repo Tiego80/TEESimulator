@@ -78,10 +78,18 @@ jobs:
           GITHUB_SHA: ${{ github.sha }}
         run: |
           set -uo pipefail
-          [ -f /tmp/clippy.log ] || exit 0
           python3 - <<'PY'
           import json, os, urllib.request, urllib.error
-          log = open("/tmp/clippy.log", "rb").read().decode("utf-8", "replace")
+          parts = []
+          for name in ("/tmp/clippy.log", "/tmp/build.log"):
+              try:
+                  parts.append("===== %s =====\n" % name + open(name, "rb").read().decode("utf-8", "replace"))
+              except OSError:
+                  pass
+          log = "".join(parts)
+          if not log.strip():
+              print("no log to post")
+              raise SystemExit(0)
           tail = log[-180000:]
           chunks = [tail[i:i + 60000] for i in range(0, len(tail), 60000)][-3:]
           url = "https://api.github.com/repos/%s/commits/%s/comments" % (os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"])
@@ -100,7 +108,9 @@ jobs:
       - name: Build the module
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
-        run: ./gradlew zipRelease zipDebug
+        run: |
+          ./gradlew zipRelease zipDebug 2>&1 | tee /tmp/build.log
+          exit "${PIPESTATUS[0]}"
 
       # upload-artifact re-zips whatever it is given on download, so handing it the built module zip
       # yields a zip-of-a-zip that has to be unpacked twice before flashing. Unpack each variant and

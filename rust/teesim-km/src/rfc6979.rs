@@ -23,7 +23,7 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
 
 use crate::OpError;
-use kmr_common::crypto::{hmac, AccumulatingOperation, Hmac, Sha256};
+use kmr_common::crypto::{hmac, Hmac, Sha256};
 use kmr_crypto_boring::{hmac::BoringHmac, sha256::BoringSha256};
 use kmr_wire::keymint::Digest;
 use openssl_sys as ffi;
@@ -166,12 +166,14 @@ impl Bn {
 
     fn cmp(&self, other: &Bn) -> core::cmp::Ordering {
         // Safety: BN_cmp reads both operands; the sign is the ordering.
-        unsafe { ffi::BN_cmp(self.0, other.0) }.cmp(&0)
+        let rc = unsafe { ffi::BN_cmp(self.0, other.0) };
+        rc.cmp(&0)
     }
 
     fn is_zero(&self) -> bool {
         // Safety: BN_is_zero reads the operand.
-        unsafe { ffi::BN_is_zero(self.0) } == 1
+        let rc = unsafe { ffi::BN_is_zero(self.0) };
+        rc == 1
     }
 }
 
@@ -405,10 +407,12 @@ pub(crate) fn ecdsa_p256_sha256_der(d_pkcs8: &[u8], msg: &[u8]) -> Result<Vec<u8
 
     let seeded = hmac_sha256(&k_bytes, &[&v_bytes, &[0x00], &d_octets, &h1_octets])?;
     k_bytes.copy_from_slice(&seeded);
-    v_bytes.copy_from_slice(&hmac_sha256(&k_bytes, &[&v_bytes])?);
+    let next_v = hmac_sha256(&k_bytes, &[&v_bytes])?;
+    v_bytes.copy_from_slice(&next_v);
     let seeded = hmac_sha256(&k_bytes, &[&v_bytes, &[0x01], &d_octets, &h1_octets])?;
     k_bytes.copy_from_slice(&seeded);
-    v_bytes.copy_from_slice(&hmac_sha256(&k_bytes, &[&v_bytes])?);
+    let next_v = hmac_sha256(&k_bytes, &[&v_bytes])?;
+    v_bytes.copy_from_slice(&next_v);
 
     // The candidate loop of §3.2 step h: a candidate `k` is rejected when it is 0 or ≥ q, and a
     // signature is rejected when r or s is 0; either advances the DRBG and tries again.
@@ -416,7 +420,8 @@ pub(crate) fn ecdsa_p256_sha256_der(d_pkcs8: &[u8], msg: &[u8]) -> Result<Vec<u8
         // T = the leftmost qlen bits of the DRBG's output; with qlen = 256 one block is enough.
         let mut t = Vec::with_capacity(QLEN_BYTES);
         while t.len() < QLEN_BYTES {
-            v_bytes.copy_from_slice(&hmac_sha256(&k_bytes, &[&v_bytes])?);
+            let next_v = hmac_sha256(&k_bytes, &[&v_bytes])?;
+            v_bytes.copy_from_slice(&next_v);
             t.extend_from_slice(&v_bytes);
         }
         let k = Bn::from_be(&t[..QLEN_BYTES])?;
@@ -435,14 +440,25 @@ pub(crate) fn ecdsa_p256_sha256_der(d_pkcs8: &[u8], msg: &[u8]) -> Result<Vec<u8
             }
         }
         // §3.2 step h.3: K = HMAC_K(V || 0x00); V = HMAC_K(V).
-        k_bytes.copy_from_slice(&hmac_sha256(&k_bytes, &[&v_bytes, &[0x00]])?);
-        v_bytes.copy_from_slice(&hmac_sha256(&k_bytes, &[&v_bytes])?);
+        let next_k = hmac_sha256(&k_bytes, &[&v_bytes, &[0x00]])?;
+        k_bytes.copy_from_slice(&next_k);
+        let next_v = hmac_sha256(&k_bytes, &[&v_bytes])?;
+        v_bytes.copy_from_slice(&next_v);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `OpError` has no Debug impl, so `Result::unwrap`/`expect` cannot name it: a test helper
+    /// that panics with the message instead.
+    fn ok<T>(r: Result<T, OpError>) -> T {
+        match r {
+            Ok(v) => v,
+            Err(e) => panic!("rfc6979 test: {}", e.msg),
+        }
+    }
 
     fn from_hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
@@ -457,11 +473,12 @@ mod tests {
         // SEQUENCE { INTEGER 1, OCTET STRING (32 bytes) }: 3 + 34 = 37 (0x25) bytes of content.
         let mut sec1 = vec![0x30, 0x25, 0x02, 0x01, 0x01, 0x04, 0x20];
         sec1.extend_from_slice(&d);
-        let sig = ecdsa_p256_sha256_der(&sec1, b"sample").expect("sign");
+        let sig = ok(ecdsa_p256_sha256_der(&sec1, b"sample"));
         // Expected r, s (RFC 6979 A.2.5).
         let r = from_hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716");
         let s = from_hex("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8");
-        assert_eq!(der_int(&Bn::from_be(&r).unwrap()).unwrap().len(), 33);
+        // r starts with 0xef, so the DER INTEGER carries a 0x00 pad and is 33 bytes.
+        assert_eq!(ok(der_int(&ok(Bn::from_be(&r)))).len(), 33);
         // The signature must verify against the expected (r, s) up to low-S: compare the decoded
         // values by re-encoding.
         let (sig_r, sig_s) = decode_seq(&sig);

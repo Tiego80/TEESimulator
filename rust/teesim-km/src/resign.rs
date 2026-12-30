@@ -163,8 +163,9 @@ impl Ta {
             chain.push(leaf.to_vec());
             chain.extend(batch_chain.iter().map(|c| c.encoded_certificate.clone()));
             log::debug!(
-                "patch_attestation: leaf is already ours (issuer is the keybox batch subject and the "
-                "key description is already the profile's); returning it unchanged with {}-cert chain",
+                "patch_attestation: leaf is already ours (issuer is the keybox batch subject and \
+                 the key description is already the profile's); returning it unchanged with {}-cert \
+                 chain",
                 chain.len()
             );
             return Ok(chain);
