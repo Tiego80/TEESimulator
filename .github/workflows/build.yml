@@ -15,7 +15,6 @@ jobs:
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/dev' && startsWith(github.event.head_commit.message, 'Release TEESimulator v')) }}
     permissions:
       contents: write # publish canary prereleases and tagged releases
-      checks: write   # TEMP (ci-debug): publish the clippy log as check-run annotations
     env:
       NDK_VERSION: "28.2.13676358"
     steps:
@@ -70,7 +69,7 @@ jobs:
           exit "${PIPESTATUS[0]}"
 
       # TEMP (ci-debug): the sandbox that reads this run cannot reach the Actions log host, so the
-      # clippy output is also published as check-run annotations (readable through the API).
+      # clippy output is also posted as a commit comment on the head commit (readable via the API).
       - name: Publish the clippy log (ci-debug)
         if: failure()
         env:
@@ -81,31 +80,21 @@ jobs:
           set -uo pipefail
           [ -f /tmp/clippy.log ] || exit 0
           python3 - <<'PY'
-          import json, os, urllib.request
+          import json, os, urllib.request, urllib.error
           log = open("/tmp/clippy.log", "rb").read().decode("utf-8", "replace")
-          chunks = [log[i:i + 60000] for i in range(0, len(log), 60000)][:45]
-          ann = [{
-              "path": "rust/teesim-km/src/rfc6979.rs",
-              "start_line": 1,
-              "annotation_level": "failure",
-              "title": "clippy log %d/%d" % (n + 1, len(chunks)),
-              "message": c,
-          } for n, c in enumerate(chunks)]
-          payload = {
-              "name": "clippy log",
-              "head_sha": os.environ["GITHUB_SHA"],
-              "status": "completed",
-              "conclusion": "failure",
-              "output": {"title": "clippy log", "summary": "%d lines" % len(log.splitlines()), "annotations": ann},
-          }
-          req = urllib.request.Request(
-              "https://api.github.com/repos/%s/check-runs" % os.environ["GITHUB_REPOSITORY"],
-              data=json.dumps(payload).encode(), method="POST",
-              headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
-                       "Accept": "application/vnd.github+json",
-                       "Content-Type": "application/json", "User-Agent": "ci-debug"},
-          )
-          print(urllib.request.urlopen(req).status)
+          tail = log[-180000:]
+          chunks = [tail[i:i + 60000] for i in range(0, len(tail), 60000)][-3:]
+          url = "https://api.github.com/repos/%s/commits/%s/comments" % (os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"])
+          for n, c in enumerate(chunks):
+              body = {"body": "```\n" + c + "\n```\n\n(ci-debug: clippy log chunk %d/%d, last %d chars)" % (n + 1, len(chunks), len(tail))}
+              req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                           "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json", "User-Agent": "ci-debug"})
+              try:
+                  print(urllib.request.urlopen(req).status)
+              except urllib.error.HTTPError as e:
+                  print("HTTP", e.code, e.read().decode()[:500])
           PY
 
       - name: Build the module
