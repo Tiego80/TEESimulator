@@ -65,52 +65,12 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
         run: |
           rustup component add clippy
-          ./rust/build.sh clippy 2>&1 | tee /tmp/clippy.log
-          exit "${PIPESTATUS[0]}"
-
-      # TEMP (ci-debug): the sandbox that reads this run cannot reach the Actions log host, so the
-      # clippy output is also posted as a commit comment on the head commit (readable via the API).
-      - name: Publish the clippy log (ci-debug)
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_SHA: ${{ github.sha }}
-        run: |
-          set -uo pipefail
-          python3 - <<'PY'
-          import json, os, urllib.request, urllib.error
-          parts = []
-          for name in ("/tmp/clippy.log", "/tmp/build.log"):
-              try:
-                  parts.append("===== %s =====\n" % name + open(name, "rb").read().decode("utf-8", "replace"))
-              except OSError:
-                  pass
-          log = "".join(parts)
-          if not log.strip():
-              print("no log to post")
-              raise SystemExit(0)
-          tail = log[-180000:]
-          chunks = [tail[i:i + 60000] for i in range(0, len(tail), 60000)][-3:]
-          url = "https://api.github.com/repos/%s/commits/%s/comments" % (os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"])
-          for n, c in enumerate(chunks):
-              body = {"body": "```\n" + c + "\n```\n\n(ci-debug: clippy log chunk %d/%d, last %d chars)" % (n + 1, len(chunks), len(tail))}
-              req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
-                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
-                           "Accept": "application/vnd.github+json",
-                           "Content-Type": "application/json", "User-Agent": "ci-debug"})
-              try:
-                  print(urllib.request.urlopen(req).status)
-              except urllib.error.HTTPError as e:
-                  print("HTTP", e.code, e.read().decode()[:500])
-          PY
+          ./rust/build.sh clippy
 
       - name: Build the module
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
-        run: |
-          ./gradlew zipRelease zipDebug 2>&1 | tee /tmp/build.log
-          exit "${PIPESTATUS[0]}"
+        run: ./gradlew zipRelease zipDebug
 
       # upload-artifact re-zips whatever it is given on download, so handing it the built module zip
       # yields a zip-of-a-zip that has to be unpacked twice before flashing. Unpack each variant and
